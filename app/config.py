@@ -235,8 +235,17 @@ if VECTOR_DB_TYPE == VectorDBType.PGVECTOR:
 
 ## Embeddings
 
+# Providers whose clients can inject arbitrary fields into the request body,
+# which is what body-field asymmetry (input_type / task) requires. Prefix-based
+# asymmetry has no such constraint and works with every provider.
+ASYMMETRIC_CAPABLE_PROVIDERS = (EmbeddingsProvider.OPENAI, EmbeddingsProvider.AZURE)
 
-def init_embeddings(provider, model, dimensions=None):
+
+def init_embeddings(provider, model, dimensions=None, extra_body=None):
+    if extra_body and provider not in ASYMMETRIC_CAPABLE_PROVIDERS:
+        raise ValueError(
+            f"extra_body is not supported for embeddings provider '{provider.value}'."
+        )
     if provider == EmbeddingsProvider.OPENAI:
         from langchain_openai import OpenAIEmbeddings
 
@@ -250,6 +259,8 @@ def init_embeddings(provider, model, dimensions=None):
         )
         if dimensions is not None:
             kwargs["dimensions"] = dimensions
+        if extra_body:
+            kwargs["model_kwargs"] = {"extra_body": extra_body}
         return OpenAIEmbeddings(**kwargs)
     elif provider == EmbeddingsProvider.AZURE:
         from langchain_openai import AzureOpenAIEmbeddings
@@ -264,6 +275,8 @@ def init_embeddings(provider, model, dimensions=None):
         )
         if dimensions is not None:
             kwargs["dimensions"] = dimensions
+        if extra_body:
+            kwargs["model_kwargs"] = {"extra_body": extra_body}
         return AzureOpenAIEmbeddings(**kwargs)
     elif provider == EmbeddingsProvider.HUGGINGFACE:
         from langchain_huggingface import HuggingFaceEmbeddings
@@ -318,6 +331,63 @@ def init_embeddings(provider, model, dimensions=None):
         raise ValueError(f"Unsupported embeddings provider: {provider}")
 
 
+def build_embeddings(
+    provider,
+    model,
+    dimensions=None,
+    asymmetric=False,
+    input_type_field="input_type",
+    input_type_storage="passage",
+    input_type_query="query",
+    storage_prefix="",
+    query_prefix="",
+):
+    """Build the embeddings object the vector store is given.
+
+    Returns a plain provider client unless asymmetry is configured, in which
+    case it returns an AsymmetricEmbeddings wrapper that sends `input_type`
+    (body-field mode) and/or a text prefix appropriate to each operation.
+    """
+    if asymmetric and provider not in ASYMMETRIC_CAPABLE_PROVIDERS:
+        raise ValueError(
+            f"EMBEDDINGS_ASYMMETRIC=true is not supported for provider "
+            f"'{provider.value}'. Use EMBEDDINGS_STORAGE_PREFIX / "
+            f"EMBEDDINGS_QUERY_PREFIX for prefix-based asymmetric models instead."
+        )
+
+    if not (asymmetric or storage_prefix or query_prefix):
+        return init_embeddings(provider, model, dimensions=dimensions)
+
+    from app.services.embeddings import AsymmetricEmbeddings
+
+    if asymmetric:
+        storage_embeddings = init_embeddings(
+            provider,
+            model,
+            dimensions=dimensions,
+            extra_body={input_type_field: input_type_storage},
+        )
+        query_embeddings = init_embeddings(
+            provider,
+            model,
+            dimensions=dimensions,
+            extra_body={input_type_field: input_type_query},
+        )
+    else:
+        # Prefix-only mode: the two clients would be identical, so share one.
+        # Building two would load a local model (huggingface) into memory twice.
+        storage_embeddings = query_embeddings = init_embeddings(
+            provider, model, dimensions=dimensions
+        )
+
+    return AsymmetricEmbeddings(
+        storage_embeddings=storage_embeddings,
+        query_embeddings=query_embeddings,
+        storage_prefix=storage_prefix,
+        query_prefix=query_prefix,
+    )
+
+
 EMBEDDINGS_PROVIDER = EmbeddingsProvider(
     get_env_variable("EMBEDDINGS_PROVIDER", EmbeddingsProvider.OPENAI.value).lower()
 )
@@ -364,8 +434,35 @@ elif EMBEDDINGS_PROVIDER == EmbeddingsProvider.BEDROCK:
 else:
     raise ValueError(f"Unsupported embeddings provider: {EMBEDDINGS_PROVIDER}")
 
-embeddings = init_embeddings(
-    EMBEDDINGS_PROVIDER, EMBEDDINGS_MODEL, dimensions=EMBEDDINGS_DIMENSIONS
+# Asymmetric embeddings: models that expect stored passages and search queries
+# to be embedded differently, either via a request body field (input_type, or
+# `task` for Jina) or via a text prefix (E5 / BGE / nomic).
+EMBEDDINGS_ASYMMETRIC = get_env_variable("EMBEDDINGS_ASYMMETRIC", "False").lower() in (
+    "true",
+    "1",
+    "yes",
+    "on",
+)
+EMBEDDINGS_INPUT_TYPE_FIELD = get_env_variable(
+    "EMBEDDINGS_INPUT_TYPE_FIELD", "input_type"
+)
+EMBEDDINGS_INPUT_TYPE_STORAGE = get_env_variable(
+    "EMBEDDINGS_INPUT_TYPE_STORAGE", "passage"
+)
+EMBEDDINGS_INPUT_TYPE_QUERY = get_env_variable("EMBEDDINGS_INPUT_TYPE_QUERY", "query")
+EMBEDDINGS_STORAGE_PREFIX = get_env_variable("EMBEDDINGS_STORAGE_PREFIX", "")
+EMBEDDINGS_QUERY_PREFIX = get_env_variable("EMBEDDINGS_QUERY_PREFIX", "")
+
+embeddings = build_embeddings(
+    EMBEDDINGS_PROVIDER,
+    EMBEDDINGS_MODEL,
+    dimensions=EMBEDDINGS_DIMENSIONS,
+    asymmetric=EMBEDDINGS_ASYMMETRIC,
+    input_type_field=EMBEDDINGS_INPUT_TYPE_FIELD,
+    input_type_storage=EMBEDDINGS_INPUT_TYPE_STORAGE,
+    input_type_query=EMBEDDINGS_INPUT_TYPE_QUERY,
+    storage_prefix=EMBEDDINGS_STORAGE_PREFIX,
+    query_prefix=EMBEDDINGS_QUERY_PREFIX,
 )
 
 logger.info(f"Initialized embeddings of type: {type(embeddings)}")
